@@ -3148,7 +3148,21 @@ function persistAll() {
 }
 window.addEventListener('pagehide', persistAll);
 window.addEventListener('beforeunload', persistAll);
-document.addEventListener('visibilitychange', function () { if (document.hidden) persistAll(); });
+document.addEventListener('visibilitychange', function () { if (document.hidden) persistAll(); else unblackout(); });
+
+/* ── 修「窗口被别的视频窗口完全遮住后，切回来只剩黑屏」──
+   原理：Chromium 对被完全遮挡的窗口会停掉渲染（省电优化），用硬件解码播视频的
+   窗口被遮住再露出来时，有时合成器只交出黑帧。按 HTML 规范，给 currentTime 赋值
+   （哪怕赋的还是同一个值）会强制触发一次 seek → 解码器重绘当前帧，画面立刻回来。
+   seek 到同一时间不产生跳帧、不动播放进度、对正在播的画面无感。 */
+function unblackout() {
+  try {
+    if (v && v.readyState >= 2 && document.visibilityState === 'visible') {
+      v.currentTime = v.currentTime;
+    }
+  } catch (e) {}
+}
+window.addEventListener('focus', unblackout);
 
 /* ── 进度条：点一下跳、按住拖 ──
    ⚠️ 触控板 pointermove 一秒能来上百个。以前每个都直写 v.currentTime，
