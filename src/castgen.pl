@@ -141,6 +141,45 @@ if (!$blocked) {
     }
 }
 
+# ── 媒体探测：给「每一集」都跑一遍，不只是用户双击的那一片 ──
+# ffmpeg 只读文件头就退出，实测 50 集串行 0.42 秒，完全白送。
+# 返回 JSON 字符串（页面里统一成 info 对象），读不到给 'null'，界面显示横线。
+my $FFMPEG = '';
+for my $c ('/Users/roxwang/.local/bin/ffmpeg', '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg') {
+    if (-x $c) { $FFMPEG = $c; last; }
+}
+sub ctOf { my $f = shift; return lc($1) if $f =~ /\.([^.\/]+)$/; return ''; }
+
+sub probeInfo {
+    my ($path) = @_;
+    return 'null' if $FFMPEG eq '';
+    my $q = $path;
+    $q =~ s/'/'\\''/g;                          # 路径里有单引号也不会把 shell 搞崩
+    my $raw = '';
+    if (open(my $ih, '-|', '/bin/sh', '-c', "$FFMPEG -hide_banner -i '$q' 2>&1 </dev/null")) {
+        local $/;
+        $raw = <$ih>;
+        close $ih;
+    }
+    $raw = '' unless defined $raw;
+    my ($vc, $w, $h, $fps, $ac, $sr, $ch) = ('', '', '', '', '', '', '');
+    $vc = $1 if $raw =~ /Video:\s*([A-Za-z0-9_]+)/;
+    ($w, $h) = ($1, $2) if $raw =~ /Video:.*?,\s*(\d{2,5})x(\d{2,5})/;
+    $fps = $1 if $raw =~ /([\d.]+)\s*fps/;
+    $ac  = $1 if $raw =~ /Audio:\s*([A-Za-z0-9_]+)/;
+    $sr  = $1 if $raw =~ /Audio:.*?,\s*(\d+)\s*Hz/i;
+    $ch  = $1 if $raw =~ /Audio:.*?Hz,\s*([A-Za-z0-9. ]+?)\s*,/i;
+    my $durS = '';
+    $durS = sprintf('%d:%02d', $2 + $1 * 60, $3) if $raw =~ /Duration:\s*(\d+):(\d+):(\d+)/;
+    my $srF = (defined $sr && $sr =~ /^\d+$/ && $sr >= 1000) ? sprintf('%.1f kHz', $sr / 1000) : $sr;
+    $ch = ucfirst(lc($ch)) if defined $ch && $ch =~ /^(mono|stereo)$/i;
+    return 'null' if $w eq '' && $ac eq '';
+    return '{"vc":"' . jesc($vc) . '","w":"' . jesc($w) . '","h":"' . jesc($h)
+          . '","fps":"' . jesc($fps) . '","ac":"' . jesc($ac) . '","sr":"' . jesc($srF)
+          . '","ch":"' . jesc($ch) . '","dur":"' . jesc($durS)
+          . '","f":"' . jesc(uc(ctOf($path))) . '"}';
+}
+
 my $SUB_ONE  = 300 * 1024;               # 单个字幕上限 300 KB
 my $SUB_ALL  = 6 * 1024 * 1024;          # 所有字幕加起来上限 6 MB
 my $subTotal = 0;
@@ -179,68 +218,29 @@ for my $i (0 .. $#files) {
     my $sub2 = defined $subTxt[1]  ? $subTxt[1]  : '';
     my $sn2  = defined $subName[1] ? $subName[1] : '';
 
-    # 每集自己的体积 + 容器格式：换集时播放页据此刷新媒体信息，不再套用主片的 ffprobe 单例
-    my $zs = szstr(-s $path);
-    my $fmt = ($name =~ /\.([^.\/]+)$/) ? uc($1) : '';
+    # 每集自己的完整媒体信息：编码 / 分辨率 / 帧率 / 音轨 / 体积 / 时长 / 容器。
+    # 关键：对这一集本身跑 ffmpeg，不是拿主片那一份套所有集 —— 那正是「切集后详情变空」的根因。
+    my $zs  = szstr(-s $path);
+    my $inf = probeInfo($path);
     push @items, '{"u":"file://' . uesc($path) . '","n":"' . jesc($name) . '","s":"' . $sub
                . '","sn":"' . jesc($sn) . '","s2":"' . $sub2
                . '","sn2":"' . jesc($sn2) . '","d":"' . (defined $dur[$i] ? $dur[$i] : '')
-               . '","z":"' . jesc($zs) . '","f":"' . jesc($fmt) . '"}';
+               . '","z":"' . jesc($zs) . '","f":"' . jesc(uc(ctOf($path)))
+               . '","info":' . $inf . '}';
 }
 
 my $json = '[' . join(',', @items) . ']';
 my $cur  = 'file://' . uesc($video);
 
-# ── 媒体信息（分辨率 / 编码 / 帧率 / 音轨 / 体积 / 时长）──
-# ffmpeg 只解个文件头就退出，47 分钟的片子实测 0.05 秒，几乎白送。
-# 读不到（ffmpeg 不在 / 格式不认 / 被隐私权限挡住）就给 null，那一栏显示一条横线。
-my $INFO = 'null';
-my $VCODEC = '';
-{
-    my $ff = '';
-    for my $c ('/Users/roxwang/.local/bin/ffmpeg', '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg') {
-        if (-x $c) { $ff = $c; last; }
-    }
-    if ($ff ne '') {
-        my $q = $video;
-        $q =~ s/'/'\\''/g;                       # 路径里有单引号也不会把 shell 搞崩
-        my $raw = '';
-        if (open(my $ih, '-|', '/bin/sh', '-c', "$ff -hide_banner -i '$q' 2>&1 </dev/null")) {
-            local $/;
-            $raw = <$ih>;
-            close $ih;
-        }
-        $raw = '' unless defined $raw;
-        my ($vc, $w, $h, $fps, $ac, $sr, $ch) = ('', '', '', '', '', '', '');
-        $vc  = $1 if $raw =~ /Video:\s*([A-Za-z0-9_]+)/;
-        $VCODEC = lc($vc);
-        ($w, $h) = ($1, $2) if $raw =~ /Video:.*?,\s*(\d{2,5})x(\d{2,5})/;
-        $fps = $1 if $raw =~ /([\d.]+)\s*fps/;
-        $ac  = $1 if $raw =~ /Audio:\s*([A-Za-z0-9_]+)/;
-        $sr  = $1 if $raw =~ /Audio:.*?,\s*(\d+)\s*Hz/i;
-        $ch  = $1 if $raw =~ /Audio:.*?Hz,\s*([A-Za-z0-9. ]+?)\s*,/i;
-
-        my $durS = '';
-        $durS = sprintf('%d:%02d', $2 + $1 * 60, $3) if $raw =~ /Duration:\s*(\d+):(\d+):(\d+)/;
-
-        my $size = szstr(-s $video);
-        my $srF = ($sr =~ /^\d+$/ && $sr >= 1000) ? sprintf('%.1f kHz', $sr / 1000) : $sr;
-        $ch = ucfirst(lc($ch)) if defined $ch && $ch =~ /^(mono|stereo)$/i;
-
-        if ($w ne '' || $ac ne '' || $size ne '') {
-            # f = 原文件容器格式：remux 后 curSrc 变成 remux.mp4，靠它显示用户实际打开的格式
-            $INFO = '{"vc":"' . jesc($vc) . '","w":"' . jesc($w) . '","h":"' . jesc($h)
-                  . '","fps":"' . jesc($fps) . '","ac":"' . jesc($ac) . '","sr":"' . jesc($srF)
-                  . '","ch":"' . jesc($ch) . '","size":"' . jesc($size) . '","dur":"' . jesc($durS)
-                  . '","f":"' . jesc(uc(ctOf($video))) . '"}';
-        }
-    }
-}
+# ── 主片媒体信息：和列表每一集用同一个 probeInfo，结构完全一致 ──
+# 保留 __CAST_INFO__ 只为兼容老逻辑；页面现在以 LIST[i].info 为唯一准绳。
+my $INFO    = probeInfo($video);
+my $VCODEC  = '';
+if ($INFO ne 'null' && $INFO =~ /"vc":"([^"]*)"/) { $VCODEC = lc($1); }
 
 # ── 重封装：Chrome 不认这个盒子（TS / AVI / WMV / FLV…）就换个 MP4 的盒子 ──
 # -c copy = 音视频原样搬过去，**不重新编码**，画质音质一点不掉
 # 产物放在 $TMPDIR 里，永远只有一个，重启自动清
-sub ctOf { my $f = shift; return lc($1) if $f =~ /\.([^.\/]+)$/; return ''; }
 
 sub remux {
     my ($src, $outdir) = @_;

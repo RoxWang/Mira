@@ -1935,7 +1935,18 @@ function playDrop(items, title, resumeIdx) {
     /* k = 稳定记忆键：文件夹里是「文件夹名/相对路径」（跨刷新不变），
        单文件拖入是文件名。blob: URL 每次都变、绝不能拿来当记忆键。 */
     return { u: URL.createObjectURL(it.f), n: it.f.name, k: it.p, s: '', sn: '', s2: '', sn2: '', d: '',
-             z: it.f.size || 0, f: extOf(it.f.name) };   /* z/f：本片体积(字节)与容器格式，换集时媒体信息据此刷新 */
+             z: it.f.size || 0, f: extOf(it.f.name), info: null };   /* info 由 probeFileInfo 异步填，编码/帧率/音轨 */
+  });
+  /* 网页端每一集都读自己的文件头 —— 和 App 端 castgen 每一集跑 ffmpeg 是同一件事。
+     异步回来后只刷当前那一条，不打断播放；切集时各集互不影响。 */
+  LIST.forEach(function (e, i) {
+    var f = vids[i] && vids[i].f;
+    if (!f) return;
+    probeFileInfo(f, function (inf) {
+      if (!inf || !LIST[i]) return;
+      LIST[i].info = inf;
+      if (curIdx === i) showInfo();
+    });
   });
   folderMode = !!title;          /* 有文件夹名 = 多集影视剧模式，开启「文件夹刷新续播」 */
   curFolderName = title || '';   /* 记下剧名 —— fres 里存它，刷新/重开时核对是不是同一部剧 */
@@ -3297,7 +3308,13 @@ pick.onchange = function (e) {
   pick.value = '';                                  /* 允许再次选同一个文件 */
   if (files.length === 1) {
     LIST = []; buildList();
-    curSingleMeta = { z: files[0].size || 0, f: extOf(files[0].name), n: files[0].name };
+    curSingleMeta = { z: files[0].size || 0, f: extOf(files[0].name), n: files[0].name, info: null };
+    var pickFile = files[0];
+    probeFileInfo(pickFile, function (inf) {
+      if (!inf) return;
+      curSingleMeta.info = inf;
+      showInfo();
+    });
     load(URL.createObjectURL(files[0]), epi(stem(files[0].name)), '', '', -1, '', '',
          files[0].name + '|' + files[0].size);
   } else {                                           /* 一次选多个 → 直接当播放列表 */
@@ -3499,15 +3516,190 @@ window.addEventListener('blur', function () {
   posPut();
 });
 
+/* ── 网页端媒体探测：浏览器不给编码/帧率/音轨，但文件头里有 ──
+   App 那边由 castgen 跑 ffmpeg 把每一集的 info 都注入好；网页版没有进程可跑，
+   就用 FileReader 读文件前面一段，纯 JS 解析 MP4/MOV 的 box 与 MKV/WebM 的 EBML。
+   产出的 info 结构和 App 端完全一致 —— showInfo 只认这一个结构，两端体验才统一。
+   只读头 2 MB（moov 在文件尾的非 faststart 文件再补读尾巴），不碰视频数据本身。 */
+function parseMP4Head(b) {
+  var d = new DataView(b), n = b.byteLength, out = null;
+  function boxes(a, z) {
+    var arr = [], p = a;
+    while (p + 8 <= z) {
+      var sz = d.getUint32(p), ty = String.fromCharCode(d.getUint8(p+4), d.getUint8(p+5), d.getUint8(p+6), d.getUint8(p+7));
+      if (sz === 1) { if (p + 16 > z) break; sz = d.getUint32(p+8); }
+      if (sz < 8 || p + sz > z) break;
+      arr.push({ t: ty, s: p + 8, e: p + sz });
+      p += sz;
+    }
+    return arr;
+  }
+  function find(a, z, t) { var bs = boxes(a, z); for (var i=0;i<bs.length;i++) if (bs[i].t===t) return bs[i]; return null; }
+  var moov = find(0, n, 'moov');
+  /* 非 faststart：moov 在文件尾。直接在整块里找 'moov' 四个字节，从它前面 4 字节当 box 头读。 */
+  if (!moov) {
+    var u8 = new Uint8Array(b);
+    for (var q = n - 8; q >= 0; q--) {
+      if (u8[q]===109 && u8[q+1]===111 && u8[q+2]===111 && u8[q+3]===118) {
+        var ms = Math.max(0, q - 4), msz = d.getUint32(ms);
+        if (msz >= 8 && ms + msz <= n) { moov = { t:'moov', s:q, e:ms+msz }; break; }
+      }
+    }
+  }
+  if (!moov) return null;
+  out = { vc:'', w:'', h:'', fps:'', ac:'', sr:'', ch:'', dur:'', f:'' };
+  var traks = boxes(moov.s, moov.e);
+  for (var ti=0; ti<traks.length; ti++) {
+    if (traks[ti].t !== 'trak') continue;
+    var tr = traks[ti], hdlr = find(tr.s, tr.e, 'mdia');
+    if (!hdlr) continue;
+    var md = boxes(hdlr.s, hdlr.e), kind = '', mdhd = null, stbl = null;
+    for (var mi=0; mi<md.length; mi++) {
+      if (md[mi].t === 'hdlr' && md[mi].s + 12 <= md[mi].e) {
+        kind = String.fromCharCode(d.getUint8(md[mi].s+8), d.getUint8(md[mi].s+9), d.getUint8(md[mi].s+10), d.getUint8(md[mi].s+11));
+      }
+      if (md[mi].t === 'mdhd') mdhd = md[mi];
+      if (md[mi].t === 'minf') { var mn = find(md[mi].s, md[mi].e, 'stbl'); if (mn) stbl = mn; }
+    }
+    if (mdhd) {
+      var ver = d.getUint8(mdhd.s), ts = 0, du = 0;
+      if (ver === 1 && mdhd.s + 32 <= mdhd.e) { ts = d.getUint32(mdhd.s+20); du = d.getUint32(mdhd.s+28); }
+      else if (mdhd.s + 20 <= mdhd.e) { ts = d.getUint32(mdhd.s+12); du = d.getUint32(mdhd.s+16); }
+      if (ts && du && !out.dur) {
+        var sec = du / ts;
+        out.dur = sec >= 3600 ? Math.floor(sec/3600)+':'+String(Math.floor(sec%3600/60)).padStart(2,'0')+':'+String(Math.floor(sec%60)).padStart(2,'0')
+                : Math.floor(sec/60)+':'+String(Math.floor(sec%60)).padStart(2,'0');
+      }
+    }
+    if (!stbl) continue;
+    var stsd = find(stbl.s, stbl.e, 'stsd');
+    var stts = find(stbl.s, stbl.e, 'stts');
+    if (!stsd) continue;
+    var es = stsd.s + 8, ee = stsd.e;
+    if (es + 8 > ee) continue;
+    var sz = d.getUint32(es), fmt = String.fromCharCode(d.getUint8(es+4), d.getUint8(es+5), d.getUint8(es+6), d.getUint8(es+7));
+    fmt = fmt.toLowerCase();
+    if (kind === 'vide') {
+      out.vc = fmt === 'avc1' || fmt === 'avc3' ? 'h264' : fmt === 'hvc1' || fmt === 'hev1' ? 'hevc'
+             : fmt === 'vp09' ? 'vp9' : fmt === 'av01' ? 'av1' : fmt;
+      if (es + 36 <= ee) { out.w = String(d.getUint16(es+32)); out.h = String(d.getUint16(es+34)); }
+      if (stts && stts.s + 16 <= stts.e && ts) {
+        var delta = d.getUint32(stts.s+12);
+        if (delta > 0 && !out.fps) out.fps = String(Math.round(ts / delta * 100) / 100);
+      }
+    } else if (kind === 'soun') {
+      out.ac = fmt === 'mp4a' ? 'aac' : fmt === 'ac-3' ? 'ac3' : fmt === 'ec-3' ? 'eac3' : fmt;
+      if (es + 36 <= ee) {
+        var sr0 = d.getUint32(es+32) / 65536, ch0 = d.getUint16(es+24);
+        if (sr0 >= 1000) out.sr = (sr0/1000).toFixed(1) + ' kHz';
+        if (ch0 === 1) out.ch = 'Mono'; else if (ch0 === 2) out.ch = 'Stereo'; else if (ch0 > 0) out.ch = ch0 + ' ch';
+      }
+    }
+  }
+  return (out.vc || out.ac) ? out : null;
+}
+/* EBML：MKV/WebM 的 VINT 长度与元素遍历。只取视频/音频轨的 CodecID、宽高、采样率、声道、默认时长。 */
+function parseEBML(b) {
+  var d = new DataView(b), n = b.byteLength;
+  function vint(p, keepMark) {
+    if (p >= n) return null;
+    var f = d.getUint8(p), mask = 0x80, len = 1;
+    while (len <= 8 && !(f & mask)) { mask >>= 1; len++; }
+    if (len > 8 || p + len > n) return null;
+    var v = keepMark ? f : f & (mask - 1);
+    for (var i=1;i<len;i++) v = v * 256 + d.getUint8(p+i);
+    return { v: v, len: len, mask: mask };
+  }
+  function readVal(p, raw, len) {
+    if (p + len > n) return '';
+    /* 数值类元素：w/h/ch/type/scale 是无符号整数；sr 是浮点；dur/defdur 也是浮点。
+       这些按字符串读会得到乱码（比如 854 = 0x0356 被读成 '\\u0003V'）。 */
+    if (raw === 0xB0 || raw === 0xBA || raw === 0x9F || raw === 0x83 || raw === 0x2AD7B1 || raw === 0xD7 || raw === 0x23E383) {
+      var z = 0; for (var i=0;i<len;i++) z = z * 256 + d.getUint8(p+i); return String(z);
+    }
+    if (raw === 0xB5 || raw === 0x4489) {
+      if (len===4) return String(d.getFloat32(p));
+      if (len===8) return String(d.getFloat64(p));
+    }
+    var s=''; for (var j=0;j<len;j++) s += String.fromCharCode(d.getUint8(p+j)); return s;
+  }
+  /* EBML ID 别记错：CodecID=0x86（0xD7 是 TrackNumber），PixelWidth=0xB0（0xB9 是 FlagInterlaced） */
+  var E = { 0x18538067:'seg', 0x1549A966:'info', 0x1654AE6B:'tracks', 0xAE:'track',
+            0x86:'codec', 0x83:'type', 0xB0:'w', 0xBA:'h', 0xE0:'video', 0xE1:'audio',
+            0xB5:'sr', 0x9F:'ch', 0x23E383:'defdur', 0x2AD7B1:'scale', 0x4489:'dur' };
+  var out = { vc:'', w:'', h:'', fps:'', ac:'', sr:'', ch:'', dur:'', f:'' };
+  var got = false;
+  function walk(a, z, depth) {
+    if (depth > 12) return;
+    var p = a;
+    while (p + 2 <= z && p < n) {
+      var idb = vint(p, true); if (!idb) break;
+      var id = idb.v, q = p + idb.len;
+      var sb = vint(q, false); if (!sb) break;
+      q += sb.len;
+      if (sb.v === 0x01FFFFFFFFFFFFFF) break;
+      var end = Math.min(z, q + sb.v), name = E[id];
+      if (name === 'track') {
+        var prevV = out.vc, prevA = out.ac;
+        walk(q, end, depth + 1);
+        if (out.vc && out.vc !== prevV) got = true;
+        if (out.ac && out.ac !== prevA) got = true;
+      } else if (name === 'codec' || name === 'type' || name === 'w' || name === 'h' || name === 'sr' || name === 'ch' || name === 'defdur') {
+        var val = readVal(q, id, end - q);
+        if (name === 'codec') {
+          var c = String(val).toUpperCase();
+          if (c.indexOf('VP9') >= 0) out.vc = 'vp9';
+          else if (c.indexOf('VP8') >= 0) out.vc = 'vp8';
+          else if (c.indexOf('AV1') >= 0) out.vc = 'av1';
+          else if (c.indexOf('H.264') >= 0 || c.indexOf('AVC') >= 0) out.vc = 'h264';
+          else if (c.indexOf('H.265') >= 0 || c.indexOf('HEVC') >= 0) out.vc = 'hevc';
+          else if (c.indexOf('OPUS') >= 0) out.ac = 'opus';
+          else if (c.indexOf('VORBIS') >= 0) out.ac = 'vorbis';
+          else if (c.indexOf('AAC') >= 0) out.ac = 'aac';
+        }
+        else if (name === 'w') out.w = val;
+        else if (name === 'h') out.h = val;
+        else if (name === 'sr') { var hz = +val; if (hz >= 1000) out.sr = (hz/1000).toFixed(1)+' kHz'; }
+        else if (name === 'ch') { var cn = +val; out.ch = cn===1?'Mono':cn===2?'Stereo':(cn>0?cn+' ch':''); }
+        else if (name === 'defdur' && +val > 0 && !out.fps) out.fps = String(Math.round(1e9 / +val * 100) / 100);
+      } else if (name === 'scale' || name === 'dur' || name === 'info' || name === 'video' || name === 'audio' || name === 'tracks' || name === 'seg') {
+        if (name === 'scale') out._scale = +readVal(q, id, end - q);
+        if (name === 'dur') {
+          var sec = +readVal(q, id, end - q) * (out._scale || 1000000) / 1e9;
+          if (isFinite(sec) && sec > 0) out.dur = Math.floor(sec/60)+':'+String(Math.floor(sec%60)).padStart(2,'0');
+        }
+        walk(q, end, depth + 1);
+      }
+      p = end;
+      if (end <= q) break;
+    }
+  }
+  walk(0, n, 0);
+  delete out._scale;
+  return got ? out : null;
+}
+function probeFileInfo(file, cb) {
+  var nm = String(file && file.name || '');
+  var ext = extOf(nm);   /* 大写，和 App 端 castgen 注入的 f 完全一致 */
+  var take = Math.min(file.size, 2 * 1024 * 1024);
+  if (take < 64) { cb(null); return; }
+  var fr = new FileReader();
+  fr.onload = function () {
+    var b = fr.result;
+    var u8 = new Uint8Array(b.slice(0, 4));
+    var r = (u8[0]===0x1A && u8[1]===0x45 && u8[2]===0xDF && u8[3]===0xA3) ? parseEBML(b) : parseMP4Head(b);
+    if (r) r.f = ext;
+    cb(r);
+  };
+  fr.onerror = function () { cb(null); };
+  fr.readAsArrayBuffer(file.slice(0, take));
+}
+
 /* ── 媒体信息：像正常播放器那样分组显示（格式 / 视频轨 / 音轨 / 体积·时长） ──
-   两条数据来源，都严格绑定「当前这一部」：
-   · M = 当前片自己的静态元信息：App 文件夹列表（castgen 每集 z/f）或网页版 File（playDrop 存 z/f）。
-         容器格式、体积从这里取 —— 换一片就是另一片的数据，绝不串片。
-   · I = window.__CAST_INFO__，App 启动时 castgen 只对「注入那一片」跑一次 ffprobe 的详细数据
-         （编码 / 帧率 / 音轨…）。只有当前片正是注入那一片时才用；换集后它还是旧片的，
-         直接拿显示就是用户报的「信息不跟着视频走」的 bug。
-   分辨率 / 时长优先浏览器实时读，但只在 infoReadyFor === curSrc（这部片 metadata 已就绪）时读，
-   否则切片那一瞬会把上一部的数字贴到新片上。 */
+   唯一数据源 = 当前片自己的 info 对象：
+   · App：castgen 已对每一集都跑过 ffmpeg，info 完整注入在 LIST[i].info；
+   · 网页：probeFileInfo 读文件头解析出同结构 info，挂在 LIST[i].info / curSingleMeta.info。
+   这样从哪个端口进来、切到第几集，详情都一模一样，不再有「只有第一片详细」的问题。 */
 function fmtSize(n) {
   n = +n;
   if (!isFinite(n) || n <= 0) return '';
@@ -3526,15 +3718,15 @@ function showInfo() {
     : { Video: 'Video', Audio: 'Audio', Duration: 'Duration', Format: 'Format' };
   var rows = [];
   var M = (curIdx >= 0 && LIST[curIdx]) ? LIST[curIdx] : curSingleMeta;   /* 当前片自己的元信息 */
-  var I = (window.__CAST_INFO__ && curSrc === (window.__CAST__ || '')) ? window.__CAST_INFO__ : null;
+  var I = M && M.info;                                                    /* 唯一详情来源：本片自己探测出来的 */
   var ready = hasSrc && infoReadyFor === curSrc;
 
-  /* 容器格式：片源自带的 f，退而从当前文件名 / src 取扩展名 */
+  /* 容器格式：探测结果里的 f，退而取列表字段 / 文件名 / src 的扩展名 */
   /* 别叫 fmt：那会遮蔽全局的 fmt() 时间格式化函数，ready 后调用直接抛 TypeError */
-  var fmtCt = (M && (M.f || M.ct)) || (I && I.f) || extOf(M && M.n) || extOf(curSrc);
+  var fmtCt = (I && I.f) || (M && (M.f || M.ct)) || extOf(M && M.n) || extOf(curSrc);
   if (fmtCt) rows.push([L.Format, fmtCt]);
 
-  /* 视频轨：编码 · 分辨率 · 帧率。分辨率只有本片 metadata 到了才用浏览器实时值 */
+  /* 视频轨：编码 · 分辨率 · 帧率。分辨率探测有就用，没有再用浏览器实时的 */
   var vv = [];
   if (I && I.vc) vv.push(I.vc);
   var wh = (I && I.w && I.h) ? (I.w + '×' + I.h)
@@ -3543,7 +3735,7 @@ function showInfo() {
   if (I && I.fps) vv.push(I.fps + ' fps');
   if (vv.length) rows.push([L.Video, vv.join('  ·  ')]);
 
-  /* 音轨：只有 App 注入那一片的 ffprobe 才有，其余片源如实不显示 */
+  /* 音轨：本片探测到什么就显示什么，两端一致 */
   if (I) {
     var aa = [];
     if (I.ac) aa.push(I.ac);
@@ -3552,10 +3744,9 @@ function showInfo() {
     if (aa.length) rows.push([L.Audio, aa.join('  ·  ')]);
   }
 
-  /* 体积 · 时长：体积取本片静态值（I.size 或 M.z，字节则格式化）；
-     时长优先本片 ffprobe，其次浏览器实时，最后列表里的 mdls 值。 */
+  /* 体积 · 时长：体积取本片静态值，时长优先本片探测，其次浏览器实时，最后列表 mdls 值 */
   var mm = [];
-  var size = (I && I.size) || (M && (M.z || M.size)) || '';
+  var size = (M && (M.z || M.size)) || '';
   if (typeof size === 'number' || /^\d+$/.test(size)) size = fmtSize(size);
   if (size) mm.push(size);
   var dur = (I && I.dur) || (ready && isFinite(v.duration) && v.duration > 0 ? fmt(v.duration) : '') || (M && M.d) || '';
