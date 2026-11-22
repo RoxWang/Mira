@@ -1088,6 +1088,10 @@ var brSel  = document.getElementById('brSel');
 var brSave = document.getElementById('brSave');
 
 var LIST = [], curIdx = -1, curSrc = '', curKey = '', folderMode = false, curFolderName = '';
+/* 媒体信息「跟视频走」：curSingleMeta 是单文件（没有 LIST 项）时的体积/格式；
+   infoReadyFor 标记哪一部片的 metadata 已经就绪 —— 没就绪前不读 v.videoWidth/duration，
+   否则切片瞬间会把上一部的分辨率/时长贴到新片上。 */
+var curSingleMeta = null, infoReadyFor = '', infoSig = '';
 var BLOCKED = 0;   /* 1 = 系统不让我们列这个目录 */
 var TRACKS = [];                       /* 字幕轨：[{n: 名字, cues: [...]}] */
 var hasSrc = false;
@@ -1299,7 +1303,9 @@ var WARN_CANT_ZH  = '这个文件放不了 —— 多半是编码不支持。用
 function epLabel(a, b) { return t2('Ep ' + a + ' / ' + b, '第 ' + a + ' / ' + b + ' 集'); }
 function setPlTexts() {
   if (!plTitle || !plCount) return;
-  var f = window.__CAST_FOLDER__ || '';
+  /* 优先用当前文件夹（用户后来选的），没有再退回 App 启动时注入的那个 ——
+     否则换了一部剧，抽屉表头还挂着上一部的名字。 */
+  var f = curFolderName || window.__CAST_FOLDER__ || '';
   var named = f && !/^(Downloads|Movies|Desktop|Documents|Home|Videos|下载|影片|视频|桌面|文稿)$/i.test(f);
   plTitle.textContent = named ? f : t('Playlist');
   plTitle.title = f || t('Playlist');
@@ -1928,7 +1934,8 @@ function playDrop(items, title, resumeIdx) {
   LIST = vids.map(function (it) {
     /* k = 稳定记忆键：文件夹里是「文件夹名/相对路径」（跨刷新不变），
        单文件拖入是文件名。blob: URL 每次都变、绝不能拿来当记忆键。 */
-    return { u: URL.createObjectURL(it.f), n: it.f.name, k: it.p, s: '', sn: '', s2: '', sn2: '', d: '' };
+    return { u: URL.createObjectURL(it.f), n: it.f.name, k: it.p, s: '', sn: '', s2: '', sn2: '', d: '',
+             z: it.f.size || 0, f: extOf(it.f.name) };   /* z/f：本片体积(字节)与容器格式，换集时媒体信息据此刷新 */
   });
   folderMode = !!title;          /* 有文件夹名 = 多集影视剧模式，开启「文件夹刷新续播」 */
   curFolderName = title || '';   /* 记下剧名 —— fres 里存它，刷新/重开时核对是不是同一部剧 */
@@ -2037,6 +2044,7 @@ function showHome() {
   posPut();
   try { v.pause(); } catch (e) {}
   hasSrc = false; curSrc = ''; curKey = ''; curIdx = -1; folderMode = false; curFolderName = '';
+  curSingleMeta = null; infoReadyFor = ''; showInfo();     /* 回主页：媒体信息也跟着清空，不留上一部的 */
   hud.classList.remove('on'); clearTimeout(hudTimer);     /* 左上角 HUD 必须跟着下场 —— 不然回主页它还挂在画面上 */
   osd.classList.remove('show'); clearTimeout(osdTimer);
   empty.classList.remove('off');
@@ -2687,6 +2695,9 @@ function load(src, label, subText, subName, idx, sub2Text, sub2Name, keyHint) {
   var m = posAll();
   var pe = m[curKey];
   pendingResume = pe ? ((typeof pe === 'object') ? pe.t : pe) : 0;   /* 用稳定 key 取续播点：file:// 与文件夹多集都认 */
+  /* 切片瞬间就先用「本片」的静态元信息刷新一次（格式 / 体积 / 时长），
+     infoReadyFor 还没切过来 → 不会读到上一片的分辨率 / duration，杜绝闪旧数据。 */
+  showInfo();
   v.src = src;
   v.focus();
   v.play().then(function () { tri.classList.remove('on'); })
@@ -2698,6 +2709,7 @@ function load(src, label, subText, subName, idx, sub2Text, sub2Name, keyHint) {
 }
 v.addEventListener('loadedmetadata', function () {
   layoutVideo();
+  infoReadyFor = curSrc;                 /* 本片 metadata 到了，分辨率 / duration 才可信 */
   showInfo();
   if (!pendingResume) return;
   var t = pendingResume; pendingResume = 0;
@@ -2707,7 +2719,9 @@ v.addEventListener('loadedmetadata', function () {
   v.currentTime = t;
   showResumeTip(t, d);
 });
-v.addEventListener('resize', layoutVideo);
+/* videoWidth/Height 有时比 loadedmetadata 晚一拍才就绪（headless / 部分编码尤其明显），
+   resize 事件会在分辨率真正定下来时再发一次 —— 顺手补刷媒体信息，切片后分辨率才不会空着。 */
+v.addEventListener('resize', function () { layoutVideo(); if (infoReadyFor === curSrc) showInfo(); });
 /* 窗口缩放是连续触发的 —— 收手后 220ms 补算一次几何就够 */
 var resizeFixT = null;
 window.addEventListener('resize', function () {
@@ -3283,6 +3297,7 @@ pick.onchange = function (e) {
   pick.value = '';                                  /* 允许再次选同一个文件 */
   if (files.length === 1) {
     LIST = []; buildList();
+    curSingleMeta = { z: files[0].size || 0, f: extOf(files[0].name), n: files[0].name };
     load(URL.createObjectURL(files[0]), epi(stem(files[0].name)), '', '', -1, '', '',
          files[0].name + '|' + files[0].size);
   } else {                                           /* 一次选多个 → 直接当播放列表 */
@@ -3484,35 +3499,73 @@ window.addEventListener('blur', function () {
   posPut();
 });
 
-/* ── 媒体信息：像正常播放器那样分组显示（视频轨 / 音轨 / 时长） ──
-   __CAST_INFO__ 是右键（castgen 跑 ffprobe）注入的；拖拽 / 选文件 / 选文件夹进来的没有它，
-   浏览器只能读到分辨率 + 时长 —— 这部分如实显示，并注明详细编码需右键打开。 */
+/* ── 媒体信息：像正常播放器那样分组显示（格式 / 视频轨 / 音轨 / 体积·时长） ──
+   两条数据来源，都严格绑定「当前这一部」：
+   · M = 当前片自己的静态元信息：App 文件夹列表（castgen 每集 z/f）或网页版 File（playDrop 存 z/f）。
+         容器格式、体积从这里取 —— 换一片就是另一片的数据，绝不串片。
+   · I = window.__CAST_INFO__，App 启动时 castgen 只对「注入那一片」跑一次 ffprobe 的详细数据
+         （编码 / 帧率 / 音轨…）。只有当前片正是注入那一片时才用；换集后它还是旧片的，
+         直接拿显示就是用户报的「信息不跟着视频走」的 bug。
+   分辨率 / 时长优先浏览器实时读，但只在 infoReadyFor === curSrc（这部片 metadata 已就绪）时读，
+   否则切片那一瞬会把上一部的数字贴到新片上。 */
+function fmtSize(n) {
+  n = +n;
+  if (!isFinite(n) || n <= 0) return '';
+  return n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GB'
+       : n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB'
+       : Math.round(n / 1024) + ' KB';
+}
+function extOf(name) {
+  var m = /\.([^.\/]+)$/.exec(String(name || ''));
+  return m ? m[1].toUpperCase() : '';
+}
 function showInfo() {
   var zh = SET.lang === 1;
   var L  = zh
-    ? { Video: '视频', Audio: '音频', Duration: '时长' }
-    : { Video: 'Video', Audio: 'Audio', Duration: 'Duration' };
+    ? { Video: '视频', Audio: '音频', Duration: '时长', Format: '格式' }
+    : { Video: 'Video', Audio: 'Audio', Duration: 'Duration', Format: 'Format' };
   var rows = [];
-  var I = window.__CAST_INFO__;
+  var M = (curIdx >= 0 && LIST[curIdx]) ? LIST[curIdx] : curSingleMeta;   /* 当前片自己的元信息 */
+  var I = (window.__CAST_INFO__ && curSrc === (window.__CAST__ || '')) ? window.__CAST_INFO__ : null;
+  var ready = hasSrc && infoReadyFor === curSrc;
+
+  /* 容器格式：片源自带的 f，退而从当前文件名 / src 取扩展名 */
+  /* 别叫 fmt：那会遮蔽全局的 fmt() 时间格式化函数，ready 后调用直接抛 TypeError */
+  var fmtCt = (M && (M.f || M.ct)) || (I && I.f) || extOf(M && M.n) || extOf(curSrc);
+  if (fmtCt) rows.push([L.Format, fmtCt]);
+
+  /* 视频轨：编码 · 分辨率 · 帧率。分辨率只有本片 metadata 到了才用浏览器实时值 */
+  var vv = [];
+  if (I && I.vc) vv.push(I.vc);
+  var wh = (I && I.w && I.h) ? (I.w + '×' + I.h)
+         : (ready && v.videoWidth ? v.videoWidth + '×' + v.videoHeight : '');
+  if (wh) vv.push(wh);
+  if (I && I.fps) vv.push(I.fps + ' fps');
+  if (vv.length) rows.push([L.Video, vv.join('  ·  ')]);
+
+  /* 音轨：只有 App 注入那一片的 ffprobe 才有，其余片源如实不显示 */
   if (I) {
-    var vv = [];
-    if (I.vc) vv.push(I.vc);
-    if (I.w && I.h) vv.push(I.w + '×' + I.h);
-    if (I.fps) vv.push(I.fps + ' fps');
-    if (vv.length) rows.push([L.Video, vv.join('  ·  ')]);
     var aa = [];
     if (I.ac) aa.push(I.ac);
     if (I.sr) aa.push(I.sr);
     if (I.ch) aa.push(I.ch);
     if (aa.length) rows.push([L.Audio, aa.join('  ·  ')]);
-    var mm = [];
-    if (I.size) mm.push(I.size);
-    if (I.dur) mm.push(I.dur);
-    if (mm.length) rows.push([L.Duration, mm.join('  ·  ')]);
-  } else if (hasSrc && v.videoWidth) {                 /* 拖拽 / 选文件 / 选文件夹进来：浏览器可读的 */
-    rows.push([L.Video, v.videoWidth + '×' + v.videoHeight]);
-    if (isFinite(v.duration) && v.duration > 0) rows.push([L.Duration, fmt(v.duration)]);
   }
+
+  /* 体积 · 时长：体积取本片静态值（I.size 或 M.z，字节则格式化）；
+     时长优先本片 ffprobe，其次浏览器实时，最后列表里的 mdls 值。 */
+  var mm = [];
+  var size = (I && I.size) || (M && (M.z || M.size)) || '';
+  if (typeof size === 'number' || /^\d+$/.test(size)) size = fmtSize(size);
+  if (size) mm.push(size);
+  var dur = (I && I.dur) || (ready && isFinite(v.duration) && v.duration > 0 ? fmt(v.duration) : '') || (M && M.d) || '';
+  if (dur) mm.push(dur);
+  if (mm.length) rows.push([L.Duration, mm.join('  ·  ')]);
+
+  /* 内容没变就不碰 DOM —— resize / metadata 会补刷多次，别白白重建节点 */
+  var sig = rows.map(function (r) { return r[0] + ':' + r[1]; }).join('|');
+  if (sig === infoSig) return;
+  infoSig = sig;
   if (!rows.length) { infoEl.innerHTML = '<div class="miEmpty">—</div>'; return; }
   infoEl.innerHTML = '';
   rows.forEach(function (r) {

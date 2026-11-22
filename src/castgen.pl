@@ -72,6 +72,15 @@ sub dstr {
               : sprintf('%d:%02d', $m, $s % 60);
 }
 
+# 体积：小文件别显示成「0 MB」——列表里几十 MB 以下的短剧集很常见
+sub szstr {
+    my $b = shift;
+    return '' unless defined $b && $b > 0;
+    return sprintf('%.1f GB', $b / 1073741824) if $b >= 1073741824;
+    return sprintf('%.0f MB', $b / 1048576)    if $b >= 1048576;
+    return sprintf('%.0f KB', $b / 1024);
+}
+
 my $VIDRE = qr/\.(?:mp4|m4v|mov|mkv|webm|avi|ts|m2ts|mts|flv|wmv|asf|mpg|mpeg|mpe|vob|rm|rmvb|3gp|3g2|ogv|ogg|divx|f4v|m4a|mp3|flac|wav|aac|ac3|opus)$/i;
 
 # Chrome（也就是 Mira 底下那层）认的容器。不在名单里的就要重封装。
@@ -170,9 +179,13 @@ for my $i (0 .. $#files) {
     my $sub2 = defined $subTxt[1]  ? $subTxt[1]  : '';
     my $sn2  = defined $subName[1] ? $subName[1] : '';
 
+    # 每集自己的体积 + 容器格式：换集时播放页据此刷新媒体信息，不再套用主片的 ffprobe 单例
+    my $zs = szstr(-s $path);
+    my $fmt = ($name =~ /\.([^.\/]+)$/) ? uc($1) : '';
     push @items, '{"u":"file://' . uesc($path) . '","n":"' . jesc($name) . '","s":"' . $sub
                . '","sn":"' . jesc($sn) . '","s2":"' . $sub2
-               . '","sn2":"' . jesc($sn2) . '","d":"' . (defined $dur[$i] ? $dur[$i] : '') . '"}';
+               . '","sn2":"' . jesc($sn2) . '","d":"' . (defined $dur[$i] ? $dur[$i] : '')
+               . '","z":"' . jesc($zs) . '","f":"' . jesc($fmt) . '"}';
 }
 
 my $json = '[' . join(',', @items) . ']';
@@ -210,19 +223,16 @@ my $VCODEC = '';
         my $durS = '';
         $durS = sprintf('%d:%02d', $2 + $1 * 60, $3) if $raw =~ /Duration:\s*(\d+):(\d+):(\d+)/;
 
-        my $sz = -s $video;
-        my $size = '';
-        if (defined $sz && $sz > 0) {
-            $size = ($sz >= 1073741824) ? sprintf('%.1f GB', $sz / 1073741824)
-                                        : sprintf('%.0f MB', $sz / 1048576);
-        }
+        my $size = szstr(-s $video);
         my $srF = ($sr =~ /^\d+$/ && $sr >= 1000) ? sprintf('%.1f kHz', $sr / 1000) : $sr;
         $ch = ucfirst(lc($ch)) if defined $ch && $ch =~ /^(mono|stereo)$/i;
 
         if ($w ne '' || $ac ne '' || $size ne '') {
+            # f = 原文件容器格式：remux 后 curSrc 变成 remux.mp4，靠它显示用户实际打开的格式
             $INFO = '{"vc":"' . jesc($vc) . '","w":"' . jesc($w) . '","h":"' . jesc($h)
                   . '","fps":"' . jesc($fps) . '","ac":"' . jesc($ac) . '","sr":"' . jesc($srF)
-                  . '","ch":"' . jesc($ch) . '","size":"' . jesc($size) . '","dur":"' . jesc($durS) . '"}';
+                  . '","ch":"' . jesc($ch) . '","size":"' . jesc($size) . '","dur":"' . jesc($durS)
+                  . '","f":"' . jesc(uc(ctOf($video))) . '"}';
         }
     }
 }
