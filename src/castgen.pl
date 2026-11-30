@@ -142,7 +142,7 @@ if (!$blocked) {
 }
 
 # ── 媒体探测：给「每一集」都跑一遍，不只是用户双击的那一片 ──
-# ffmpeg 只读文件头就退出，实测 50 集串行 0.42 秒，完全白送。
+# ffmpeg 只读文件头就退出。
 # 返回 JSON 字符串（页面里统一成 info 对象），读不到给 'null'，界面显示横线。
 my $FFMPEG = '';
 for my $c ('/Users/roxwang/.local/bin/ffmpeg', '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg') {
@@ -150,17 +150,8 @@ for my $c ('/Users/roxwang/.local/bin/ffmpeg', '/opt/homebrew/bin/ffmpeg', '/usr
 }
 sub ctOf { my $f = shift; return lc($1) if $f =~ /\.([^.\/]+)$/; return ''; }
 
-sub probeInfo {
-    my ($path) = @_;
-    return 'null' if $FFMPEG eq '';
-    my $q = $path;
-    $q =~ s/'/'\\''/g;                          # 路径里有单引号也不会把 shell 搞崩
-    my $raw = '';
-    if (open(my $ih, '-|', '/bin/sh', '-c', "$FFMPEG -hide_banner -i '$q' 2>&1 </dev/null")) {
-        local $/;
-        $raw = <$ih>;
-        close $ih;
-    }
+sub parseInfo {
+    my ($raw, $path) = @_;
     $raw = '' unless defined $raw;
     my ($vc, $w, $h, $fps, $ac, $sr, $ch) = ('', '', '', '', '', '', '');
     $vc = $1 if $raw =~ /Video:\s*([A-Za-z0-9_]+)/;
@@ -180,14 +171,91 @@ sub probeInfo {
           . '","f":"' . jesc(uc(ctOf($path))) . '"}';
 }
 
+# ── 并行探测 ──
+# 这一步在「双击视频 → 窗口出现」之间，是同步的。以前一集接一集串行跑，
+# 几十集零点几秒还行，几百集的文件夹要等三四秒窗口才出来。
+# 现在一批最多 16 个 ffmpeg 同时跑，跑完一批再下一批：每批基本就是一个进程启动的时间。
+# 结果顺序和传入顺序一一对应，不回来就保持 'null'。
+sub probeAll {
+    my @paths = @_;
+    my @res = ('null') x scalar(@paths);
+    return @res if $FFMPEG eq '' || !@paths;
+    my $batch = 16;
+    for (my $i = 0; $i < @paths; $i += $batch) {
+        my $end = $i + $batch - 1;
+        $end = $#paths if $end > $#paths;
+        my @jobs = ();
+        for my $j ($i .. $end) {
+            my $q = $paths[$j];
+            $q =~ s/'/'\\''/g;                      # 路径里有单引号也不会把 shell 搞崩
+            my $pid = open(my $fh, '-|', '/bin/sh', '-c', "$FFMPEG -hide_banner -i '$q' 2>&1 </dev/null");
+            next unless defined $pid && $pid;
+            push @jobs, [$j, $fh];                 # 先把这一批全部点火
+        }
+        for my $job (@jobs) {                       # 再逐个收输出
+            my ($j, $fh) = @$job;
+            local $/;
+            my $raw = <$fh>;
+            close($fh);
+            $res[$j] = parseInfo($raw, $paths[$j]);
+        }
+    }
+    return @res;
+}
+
+# ── 字幕编码 ──
+# 老字幕站下载的中文字幕大多是 GBK / GB18030，直接嵌进页面就是满屏乱码。
+# 先验一下是不是合法 UTF-8，不是就交给系统的 iconv 按 GB18030 转一遍；转不动就原样保留。
+sub toUtf8 {
+    my ($path, $t) = @_;
+    return $t unless defined $t && length $t;
+    $t =~ s/^\xEF\xBB\xBF//;
+    my $probe = $t;
+    return $t if utf8::decode($probe);            # 本来就是合法 UTF-8
+    my $q = $path;
+    $q =~ s/'/'\\''/g;
+    my $out = '';
+    if (open(my $ch, '-|', "/usr/bin/iconv -f GB18030 -t UTF-8 '$q' 2>/dev/null")) {
+        local $/;
+        $out = <$ch>;
+        $out = '' unless defined $out;
+        close($ch);
+    }
+    return (length $out && $? == 0) ? $out : $t;
+}
+
 my $SUB_ONE  = 300 * 1024;               # 单个字幕上限 300 KB
 my $SUB_ALL  = 6 * 1024 * 1024;          # 所有字幕加起来上限 6 MB
 my $subTotal = 0;
 my @items;
 
+# 全部一起探测（并行，见 probeAll）。先记下主片是哪一条：
+# 它的编码决定要不要重封装，重封装的产物也要回填到列表里它自己那一条上。
+my @paths = map { "$dir/$_" } @files;
+my @info  = probeAll(@paths);
+my $ci = -1;
+for my $i (0 .. $#files) {
+    if ($paths[$i] eq $video) { $ci = $i; last; }
+}
+my $VCODEC = '';
+$VCODEC = lc($1) if $ci >= 0 && $info[$ci] =~ /"vc":"([^"]*)"/;
+
+# ── 重封装要先于建列表跑完：主片那一条的 u 要换成重封装后的地址 ──
+# （remux 定义在下面，具名子程序不受先后影响）
+my $REMUXED = '';        # 主片重封装出来的临时文件；空 = 没重封装（直接播原文件）
+if (!$blocked) {
+    my $ct = ctOf($video);
+    # 编码本身 Chrome 也不认（MPEG-2 / VC-1 这类）→ 换盒子没意义，别浪费时间
+    if ($ct ne '' && !$OKCT{$ct} && ($VCODEC eq '' || $OKVC{$VCODEC})) {
+        # 路径做 hash：同一部片重复开复用同一份，不同片互不干扰。$TMPDIR 重启自动清。
+        my $dirOut = ($ENV{TMPDIR} || '/tmp') . '/Mira/remux/' . substr(md5_hex($video), 0, 12);
+        $REMUXED = remux($video, $dirOut);
+    }
+}
+
 for my $i (0 .. $#files) {
     my $name = $files[$i];
-    my $path = "$dir/$name";
+    my $path = $paths[$i];
     (my $base = $path) =~ s/\.[^.\/]+$//;
 
     # ── 字幕：每个视频最多挂两条 —— 主字幕 + 辅字幕（跟 IINA 一样的两条轨）──
@@ -204,8 +272,11 @@ for my $i (0 .. $#files) {
         next if !defined $sz || $sz <= 0 || $sz > $SUB_ONE || $subTotal + $sz > $SUB_ALL;
         my $txt = '';
         if (open(my $sh, '<:raw', $cand)) { local $/; $txt = <$sh>; close $sh; }
-        next unless length $txt;
+        next unless defined $txt && length $txt;
         $txt =~ s/\r//g;
+        $txt = toUtf8($cand, $txt);              # GBK / GB18030 → UTF-8，不然页面上是乱码
+        $sz = length $txt;                       # 转码后字节数会变，按转完的记
+        next if $sz > $SUB_ONE || $subTotal + $sz > $SUB_ALL;
         push @subTxt, jesc($txt);
         my $nm = $cand;
         $nm =~ s{.*/}{};                      # 字幕轨在列表里显示它自己的文件名
@@ -221,8 +292,17 @@ for my $i (0 .. $#files) {
     # 每集自己的完整媒体信息：编码 / 分辨率 / 帧率 / 音轨 / 体积 / 时长 / 容器。
     # 关键：对这一集本身跑 ffmpeg，不是拿主片那一份套所有集 —— 那正是「切集后详情变空」的根因。
     my $zs  = szstr(-s $path);
-    my $inf = probeInfo($path);
-    push @items, '{"u":"file://' . uesc($path) . '","n":"' . jesc($name) . '","s":"' . $sub
+    my $inf = $info[$i];
+
+    # k = 稳定记忆键（永远是原文件的 file:// 地址），u = 实际交给 <video> 的地址。
+    # 主片被重封装过的话 u 是 $TMPDIR 里的临时文件：那个路径重启就变，拿它当记忆键的话
+    # 播放记录每次开机都成一条指向死路径的新记录，主页上同一集越积越多。
+    # 另外 u 对不上 __CAST__ 时页面找不到「当前是第几集」→ ⌘→ 跳错集、当前集不高亮。
+    my $origUrl = 'file://' . uesc($path);
+    my $u = $origUrl;
+    if ($i == $ci && $REMUXED ne '') { $u = 'file://' . uesc($REMUXED); }
+
+    push @items, '{"u":"' . $u . '","k":"' . $origUrl . '","n":"' . jesc($name) . '","s":"' . $sub
                . '","sn":"' . jesc($sn) . '","s2":"' . $sub2
                . '","sn2":"' . jesc($sn2) . '","d":"' . (defined $dur[$i] ? $dur[$i] : '')
                . '","z":"' . jesc($zs) . '","f":"' . jesc(uc(ctOf($path)))
@@ -231,12 +311,11 @@ for my $i (0 .. $#files) {
 
 my $json = '[' . join(',', @items) . ']';
 my $cur  = 'file://' . uesc($video);
+$cur     = 'file://' . uesc($REMUXED) if $REMUXED ne '';
 
-# ── 主片媒体信息：和列表每一集用同一个 probeInfo，结构完全一致 ──
+# ── 主片媒体信息：和列表每一集用的是同一份 parseInfo 结果，结构完全一致 ──
 # 保留 __CAST_INFO__ 只为兼容老逻辑；页面现在以 LIST[i].info 为唯一准绳。
-my $INFO    = probeInfo($video);
-my $VCODEC  = '';
-if ($INFO ne 'null' && $INFO =~ /"vc":"([^"]*)"/) { $VCODEC = lc($1); }
+my $INFO = $ci >= 0 ? $info[$ci] : (probeAll($video))[0];
 
 # ── 重封装：Chrome 不认这个盒子（TS / AVI / WMV / FLV…）就换个 MP4 的盒子 ──
 # -c copy = 音视频原样搬过去，**不重新编码**，画质音质一点不掉
@@ -269,16 +348,6 @@ sub remux {
     return (-s $dst) ? $dst : '';
 }
 
-if (!$blocked) {
-    my $ct = ctOf($video);
-    # 编码本身 Chrome 也不认（MPEG-2 / VC-1 这类）→ 换盒子没意义，别浪费时间
-    if ($ct ne '' && !$OKCT{$ct} && ($VCODEC eq '' || $OKVC{$VCODEC})) {
-        # 路径做 hash：同一部片重复开复用同一份，不同片互不干扰。$TMPDIR 重启自动清。
-        my $dirOut = ($ENV{TMPDIR} || '/tmp') . '/Mira/remux/' . substr(md5_hex($video), 0, 12);
-        my $r = remux($video, $dirOut);
-        if ($r ne '') { $cur = 'file://' . uesc($r); }
-    }
-}
 # 换盒子也救不了的（比如 MPEG-2 / VC-1 这种 Chrome 根本没带解码器）：
 # 就还是给它原始文件，页面会明确提示"这个格式放不了"，不装作能播。
 
