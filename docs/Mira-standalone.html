@@ -292,6 +292,30 @@
     font-size: 11.5px; color: #868d97; font-variant-numeric: tabular-nums;
   }
   #plBody .it.cur .du { color: #b3cbff; }
+  #plBody .du b { font: inherit; font-weight: 400; }
+
+  /* ── 每集看到哪 ──
+     不加行高、不加文字，行还是 36px。三种状态：
+       没看过 = 原样；看到一半 = 行底一道 2px 发丝线（跟文字左右对齐，不碰圆角）；
+       看完 = 序号换成 ✓、整行退后一层灰（像邮件里「已读」）。
+     鼠标停上去，右侧时长换成「看到哪 / 全长」。 */
+  #plBody .it .pg {
+    position: absolute; left: 10px; right: 12px; bottom: 4px; height: 2px;
+    border-radius: 1px; background: rgba(255,255,255,.08);
+    opacity: 0; pointer-events: none; transition: opacity .15s ease;
+  }
+  #plBody .it .pg::after {
+    content: ""; position: absolute; left: 0; top: 0; bottom: 0;
+    width: var(--p, 0%); border-radius: 1px; background: rgba(255,255,255,.62);
+  }
+  #plBody .it.part .pg { opacity: 1; }
+  #plBody .it.cur .pg { background: rgba(255,255,255,.18); }
+  #plBody .it.cur .pg::after { background: #b3cbff; }
+  #plBody .it.seen:not(.part):not(.cur) { color: #868d97; }
+  #plBody .it.seen:not(.part) .no { color: rgba(255,255,255,.5); }
+  #plBody .du .d1 { display: none; }
+  #plBody .it.part:hover .d0 { display: none; }
+  #plBody .it.part:hover .d1 { display: inline; }
 
   /* ── 设置面板内部 ── */
   #setTabs {
@@ -834,6 +858,12 @@
         <div class="hd">Continue</div>
         <div class="row"><span class="lb">Autoplay next episode</span><button class="sw" data-k="autoNext"></button></div>
 
+        <!-- 睡眠定时是一次性的状态：不进 SET、不落盘，关掉页面就没了。
+             倒计时写在标签下面那行小字里（sleepPaint），不另加元素。 -->
+        <div class="hd">Sleep</div>
+        <div class="row"><span class="lb">Sleep timer<span class="hint" id="sleepHint">Minutes · while playing</span></span><span class="sg" data-sk="min"><button data-v="0">Off</button><button data-v="15">15</button><button data-v="30">30</button><button data-v="60">60</button><button data-v="90">90</button></span></div>
+        <div class="row"><span class="lb">Stop after this episode</span><button class="sw" data-sk="epi"></button></div>
+
         <div class="hd">Audio</div>
         <div class="row"><span class="lb">Volume</span><input class="sl" type="range" min="0" max="100" step="1" data-k="vol"><b class="vl" data-v="vol"></b></div>
         <div class="row"><span class="lb">Volume swipe<span class="hint">Two fingers up / down · Normal = up is louder</span></span><span class="sg" data-k="volDir"><button data-v="0">Normal</button><button data-v="1">Inverted</button></span></div>
@@ -1300,7 +1330,10 @@ var ZH = {
   'Drop videos or a folder here': '把视频或文件夹拖进来，',
   'to build a playlist': '就能建立播放列表',
   'Built-in': '内置字幕', 'Sub 2': '字幕 2',
-  'Jump to 0–90%': '跳到 0–90%'
+  'Jump to 0–90%': '跳到 0–90%',
+  /* 睡眠定时 */
+  'Sleep': '睡眠', 'Sleep timer': '睡眠定时', 'Stop after this episode': '播完这集自动停',
+  'Off': '关闭'
 };
 var NOTE_EN = 'macOS is blocking Mira from reading this folder (Downloads / Documents / Desktop are protected — every app hits this, IINA included). Two ways out: ① System Settings → Privacy & Security → Full Disk Access → "+" → in Finder press ⇧⌘G, type ~/Applications, pick Mira.app — once and it stays; ② move the show into ~/Movies, that folder is not protected and needs no permission at all.';
 var NOTE_ZH = 'macOS 挡住了 Mira 读这个文件夹。Downloads / Documents / Desktop 这三个目录是系统保护的，任何 app 都会撞上（IINA 也一样）。两条路：① 系统设置 → 隐私与安全性 → 完全磁盘访问权限 → 点「+」→ 访达里按 ⇧⌘G 输入 ~/Applications → 选 Mira.app，开一次就永久生效；② 把剧集挪到 ~/Movies，那个目录不受保护，零授权就能列出来。';
@@ -1339,6 +1372,8 @@ function walkLang(root) {
     if (par === infoEl || (infoEl && infoEl.contains(par))) continue;
     if (plBody && plBody.contains(par)) continue;          /* 列表里是文件名 */
     if (brSec && brSec.contains(par)) continue;            /* 浏览器那行由 paintBrowser() 自己写 */
+    /* 睡眠倒计时那行小字在「静态说明」和「还剩多久」之间来回切，由 sleepPaint() 自己按语言写 */
+    if (sleepHintEl && sleepHintEl.contains(par)) continue;
     /* 主页三块（继续播放 / 播放记录 / 上次文件夹）全是脚本用 t2 写的：文件名要是一个刚好跟字典
        撞上的词（比如 Settings.mp4），遍历会把它当界面文字翻掉。跳过，别碰文件名。 */
     if ((resumeEl && resumeEl.contains(par)) || (histWrap && histWrap.contains(par)) ||
@@ -1365,6 +1400,7 @@ function applyLang() {
   if (hb) hb.title = t2('Back to home (O)', '返回主页（快捷键 O）');   /* title 是属性，walkLang 管不到 */
   paintHist();
   paintBrowser();
+  sleepPaint();                                  /* 睡眠那行小字是自己写的，切语言要重写一遍 */
 }
 
 /* ── 「用哪个浏览器打开」—— 这是设置里的一个普通选项，所有平台都显示 ──
@@ -1490,8 +1526,13 @@ function posPut() {
   var t = v.currentTime || 0, d = v.duration || 0;
   if (!isFinite(d) || d < 60) return;
   var m = posAll();
-  if (t < 10 || t > d - 15) delete m[curKey];
-  else m[curKey] = { t: Math.round(t * 10) / 10, w: Date.now() };   /* w = 记下来的时间，清空范围要用 */
+  /* 看到结尾 = 看完（记进 mira.seen，列表里打 ✓）；从头重看 = 取消 ✓；看到一半 = 记位置 */
+  if (t > d - 15) { delete m[curKey]; seenPut(curKey); }
+  else if (t < 10) { delete m[curKey]; seenDrop(curKey); }
+  else {
+    m[curKey] = { t: Math.round(t * 10) / 10, w: Date.now(), d: Math.round(d) };   /* w = 记下来的时间，清空范围要用；d = 全长，列表里算进度条要用 */
+    seenDrop(curKey);
+  }
   var ks = Object.keys(m);
   if (ks.length > POSMAX) {
     ks.sort(function (a, b) { return (m[a].w || 0) - (m[b].w || 0); });   /* 真 LRU：最久没看的先走 */
@@ -1500,6 +1541,31 @@ function posPut() {
   try { localStorage.setItem(POSKEY, JSON.stringify(m)); } catch (e) {}
   saveLast(curSrc);          /* 刷新续播：仅 file:// 有效（文件夹走 dirHandle，见 resumeFolder） */
   if (folderMode) saveFolderResume();   /* 文件夹刷新续播：记下第几集 + 看到哪儿，重开目录时接着放 */
+}
+/* ── 看完的集（mira.seen）──
+   mira.pos 只存「看到一半」的：播到结尾那条记录就被删掉，于是「看完」和「没看过」长得一模一样。
+   这里单独记一份 {稳定 key: 时间}，只给播放列表打 ✓ 用，不进主页记录、不参与续播。 */
+var SEENKEY = 'mira.seen', SEENMAX = 800;
+function seenAll() { try { return JSON.parse(localStorage.getItem(SEENKEY) || '{}') || {}; } catch (e) { return {}; } }
+function seenWrite(m) { try { localStorage.setItem(SEENKEY, JSON.stringify(m)); } catch (e) {} }
+function seenPut(key) {
+  if (!key) return;
+  var m = seenAll();
+  if (m[key]) return;
+  m[key] = Date.now();
+  var ks = Object.keys(m);
+  if (ks.length > SEENMAX) {
+    ks.sort(function (a, b) { return (m[a] || 0) - (m[b] || 0); });
+    for (var i = 0; i < ks.length - SEENMAX; i++) delete m[ks[i]];
+  }
+  seenWrite(m);
+}
+function seenDrop(key) {
+  if (!key) return;
+  var m = seenAll();
+  if (!Object.prototype.hasOwnProperty.call(m, key)) return;
+  delete m[key];
+  seenWrite(m);
 }
 /* 记最近一次播放的真实文件路径（file://）。blob 选文件刷新必丢（浏览器限制），不记。 */
 function saveLast(src) {
@@ -1604,6 +1670,8 @@ function posDelete(key) {
     }
   } catch (e) {}
   if (curKey === key) { curKey = ''; posMuteSrc = key; }
+  seenDrop(key);            /* 记录删了，列表里的 ✓ 也别留着 */
+  paintProgress();
   paintHist();
 }
 /* 每条记录（含「继续播放」那条）都挂一个 ×，样式统一、不吃点击 */
@@ -1656,10 +1724,12 @@ function posClearRange(range) {
        mira.fres 是文件夹的续播点，同理。字幕库不动：那是用户手动载入的资源。 */
     try {
       localStorage.removeItem(POSKEY);
+      localStorage.removeItem(SEENKEY);          /* 「看完」的 ✓ 跟着一起清，否则列表里还挂着一排勾 */
       localStorage.removeItem('mira.last');
       localStorage.removeItem('mira.cur');
       localStorage.removeItem('mira.fres');
     } catch (e) {}
+    paintProgress();
     return;
   }
   for (var k in m) {
@@ -1668,6 +1738,13 @@ function posClearRange(range) {
     if (w && w < lim) delete m[k];
   }
   try { localStorage.setItem(POSKEY, JSON.stringify(m)); } catch (e) {}
+  var sn = seenAll();
+  for (var sk in sn) {
+    if (!Object.prototype.hasOwnProperty.call(sn, sk)) continue;
+    if (sn[sk] < lim) delete sn[sk];
+  }
+  seenWrite(sn);
+  paintProgress();
 }
 /* 播放记录只在 ⓘ 里说明（悬停才展开），正文只留一个数 —— 面板主体保持干净 */
 var histCount = document.getElementById('histCount');
@@ -1975,6 +2052,7 @@ function playDrop(items, title, resumeIdx) {
       if (!inf) return;
       e.info = inf;
       if (LIST[curIdx] === e) showInfo();
+      if (plist.classList.contains('on')) paintProgress();   /* 列表右侧的全长要靠这个探出来的时长 */
     });
   });
   folderMode = !!title;          /* 有文件夹名 = 多集影视剧模式，开启「文件夹刷新续播」 */
@@ -2865,8 +2943,14 @@ function buildList() {
     tx.className = 'tx'; tx.textContent = epi(stem(it.n));
     row.appendChild(no); row.appendChild(tx);
     var du = document.createElement('span');
-    du.className = 'du'; du.textContent = it.d || '';
+    du.className = 'du';
+    /* 时长两份：平时显示全长，鼠标停上换成「看到哪 / 全长」（文字由 paintProgress 填） */
+    var d0 = document.createElement('b'); d0.className = 'd0'; d0.textContent = it.d || '';
+    var d1 = document.createElement('b'); d1.className = 'd1';
+    du.appendChild(d0); du.appendChild(d1);
     row.appendChild(du);
+    var pg = document.createElement('i');       /* 行底那道「看到哪」的发丝线 */
+    pg.className = 'pg'; row.appendChild(pg);
     row.addEventListener('click', function (e) { e.stopPropagation(); loadEntry(i); });
     frag.appendChild(row);
   });
@@ -2875,9 +2959,60 @@ function buildList() {
   if (plFix) plFix.classList.toggle('off', !BLOCKED);
   markCur();
 }
+/* "42:10" / "1:02:03" → 秒；不是时间码就是 0（网页端列表里时长是空的） */
+function parseDur(s) {
+  var p = String(s || '').split(':');
+  if (p.length < 2 || p.length > 3) return 0;
+  var sec = 0;
+  for (var i = 0; i < p.length; i++) { if (!/^\d+$/.test(p[i])) return 0; sec = sec * 60 + (+p[i]); }
+  return sec;
+}
+/* ── 播放列表里每一集的「看到哪」──
+   数据两处：mira.pos（看到一半的：{t 秒, d 全长, w 时间}）和 mira.seen（看完的）。
+   当前这一集正在播 → 直接读 v，列表开着时每秒跟一次（见 timeupdate）；
+   其余的集只在列表重画时算一次，不跟着每帧动。所有写入都先比对再写。 */
+function paintProgress() {
+  var rows = plBody.children;
+  if (!rows.length) return;
+  var m = posAll(), s = seenAll();
+  for (var i = 0; i < rows.length; i++) {
+    var it = LIST[i];
+    if (!it) continue;
+    var row = rows[i];
+    var live = (i === curIdx && hasSrc && curKey === it.k && isFinite(v.duration) && v.duration > 0 && v.readyState >= 1);
+    var t = 0, d = 0;
+    /* 全长三个来源：记录里带的（本次更新之后记的）→ App 端 castgen 注入的 → 网页端读文件头探出来的 */
+    var dd = parseDur(it.info && it.info.dur);
+    if (live) { t = v.currentTime; d = v.duration; }
+    else {
+      var e = m[it.k];
+      if (e && typeof e === 'object') { t = e.t || 0; d = e.d || dd; }
+      else if (typeof e === 'number') { t = e; d = dd; }
+    }
+    var part = !!(t >= 10 && d > 0 && t < d - 15);      /* 跟 posPut 同一个口径：头 10 秒 / 尾 15 秒不算 */
+    var seen = !!s[it.k] && !part;
+    row.classList.toggle('part', part);
+    row.classList.toggle('seen', seen);
+    var no = row.firstElementChild;
+    var nx = seen ? '✓' : String(i + 1);
+    if (no && no.textContent !== nx) no.textContent = nx;
+    var pct = part ? Math.round(Math.min(1, t / d) * 1000) / 10 : 0;
+    if (row.__p !== pct) { row.__p = pct; row.style.setProperty('--p', pct + '%'); }
+    /* 右侧时长：全长（App 端 castgen 注入 / 网页端读文件头探出来的）；看到一半的集，鼠标停上去换成「看到哪 / 全长」 */
+    var d0 = row.querySelector('.d0'), d1 = row.querySelector('.d1');
+    var known = d || dd, t0 = known ? fmt(known) : '';
+    if (d0 && d0.textContent !== t0) d0.textContent = t0;
+    if (d1) {
+      var tx = part ? (known ? fmt(t) + ' / ' + fmt(known) : fmt(t)) : '';
+      if (d1.textContent !== tx) d1.textContent = tx;
+    }
+  }
+}
+var pgLast = 0;
 function markCur() {
   var rows = plBody.children;
   for (var i = 0; i < rows.length; i++) rows[i].classList.toggle('cur', i === curIdx);
+  paintProgress();
   var row = rows[curIdx];
   if (!row) return;
   plBody.scrollTop = Math.max(0, row.offsetTop - plBody.clientHeight / 2 + row.offsetHeight / 2);
@@ -2886,7 +3021,7 @@ function openList(on) {
   if (on) openSet(false);
   plist.classList.toggle('on', !!on);
   document.body.classList.toggle('haslist', !!on);
-  if (on) showUI();
+  if (on) { showUI(); paintProgress(); }
 }
 function openSet(on) {
   if (on) {
@@ -2923,6 +3058,60 @@ window.addEventListener('mousemove', function (e) {
   if (plist.classList.contains('on') && e.clientX > plist.getBoundingClientRect().right + 40) openList(false);
   if (setp.classList.contains('on')  && e.clientX < setp.getBoundingClientRect().left  - 40) openSet(false);
 });
+
+/* ── 列表开着时，让「当前这一集」的进度线每秒跟一次（其余的集不动）── */
+function listTick() {
+  if (!plist.classList.contains('on')) return;
+  var n = nowMs();
+  if (n - pgLast < 1000) return;
+  pgLast = n;
+  paintProgress();
+}
+
+/* ══ 睡眠定时 ══
+   一次性状态：不进 SET、不落盘，关掉页面就没了 —— 没人希望昨天定的时器今天还在跑。
+   倒数只在「正在播放」时走：暂停 / 停在主页都不算。到点只暂停，不关页面。
+   「播完这集自动停」是一次性的：这一集 ended 时不再连播，然后自己关掉。 */
+var SLEEP = { min: 0, left: 0, epi: 0, told: 0 };
+var sleepHintEl = document.getElementById('sleepHint');
+function sleepPaint() {
+  if (sleepHintEl) {
+    var tx = SLEEP.min ? fmt(SLEEP.left) + t2(' left', ' 后停') : t2('Minutes · while playing', '分钟 · 只在播放时倒数');
+    if (sleepHintEl.textContent !== tx) sleepHintEl.textContent = tx;
+  }
+  var sg = setp.querySelector('[data-sk="min"]');
+  if (sg) {
+    var bs = sg.getElementsByTagName('button');
+    for (var j = 0; j < bs.length; j++)
+      bs[j].classList.toggle('on', parseFloat(bs[j].getAttribute('data-v')) === SLEEP.min);
+  }
+  var sw = setp.querySelector('[data-sk="epi"]');
+  if (sw) sw.classList.toggle('on', !!SLEEP.epi);
+}
+function sleepSet(min) {
+  SLEEP.min = min; SLEEP.left = min * 60; SLEEP.told = 0;
+  sleepPaint();
+  flash(min ? t2('Sleep timer · ', '睡眠定时 · ') + min + t2(' min', ' 分钟') : t2('Sleep timer off', '睡眠定时已关闭'));
+}
+/* 到点那条提示要多停一会儿（人盯着屏幕，想知道为什么停了）：4 秒再收 */
+function osdSleep(txt) {
+  showOSD(txt, false);
+  clearTimeout(osdTimer);
+  osdTimer = setTimeout(function () { osd.classList.remove('show'); osdAcc = 0; }, 4000);
+}
+setInterval(function () {
+  if (!SLEEP.min) return;
+  if (hasSrc && !v.paused && !v.ended && v.readyState >= 2) SLEEP.left = Math.max(0, SLEEP.left - 1);
+  if (SLEEP.left <= 60 && !SLEEP.told) { SLEEP.told = 1; flash(t2('Sleep in 1 minute', '睡眠定时还有 1 分钟')); }
+  if (SLEEP.left <= 0) {
+    SLEEP.min = 0;
+    v.pause();
+    sleepPaint();
+    osdSleep(t2('Sleep timer · paused', '睡眠定时 · 已暂停'));
+    return;
+  }
+  sleepPaint();
+}, 1000);
 
 /* ══ 设置面板：控件 ↔ SET 双向绑 ══ */
 function syncUI() {
@@ -3109,6 +3298,20 @@ window.addEventListener('keydown', function (e) {
       }
     })(els[i]);
   }
+  /* 睡眠定时两件控件是一次性状态（SLEEP），不走 SET，单独接 */
+  var skm = setp.querySelector('[data-sk="min"]');
+  if (skm) {
+    var skbs = skm.getElementsByTagName('button');
+    for (var sj = 0; sj < skbs.length; sj++) {
+      (function (b) { b.addEventListener('click', function () { sleepSet(parseFloat(b.getAttribute('data-v'))); }); })(skbs[sj]);
+    }
+  }
+  var ske = setp.querySelector('[data-sk="epi"]');
+  if (ske) ske.addEventListener('click', function () {
+    SLEEP.epi = SLEEP.epi ? 0 : 1;
+    sleepPaint();
+    flash(t('Stop after this episode') + ' ' + t(SLEEP.epi ? 'on' : 'off'));
+  });
   var tabs = setTabs.getElementsByTagName('button');
   /* ⚠️ 这里千万不能再叫 t —— 全局有个翻译函数 t()，
      `var t` 会把它在整个 wireSet 里屏蔽掉，
@@ -3203,7 +3406,9 @@ function normKey(e) {
 
 /* ── 视频事件 ── */
 v.addEventListener('loadedmetadata', paint);
-v.addEventListener('timeupdate', function () { paint(); posTick(); });
+v.addEventListener('timeupdate', function () { paint(); posTick(); listTick(); });
+/* 暂停时拖进度：seek 完只来一次 timeupdate，会被 listTick 的每秒节流吃掉 → 暂停中拖进度线不走。seeked 直接补画一次 */
+v.addEventListener('seeked', function () { if (plist.classList.contains('on')) paintProgress(); });
 v.addEventListener('progress', paint);
 v.addEventListener('pause', function () { posPut(); showHUD(); });
 /* ⚠️ 触控板一秒能来上百个 wheel，音量跟着变就是上百次 volumechange。
@@ -3221,6 +3426,14 @@ v.addEventListener('volumechange', function () {
 v.addEventListener('play', function () { started = true; tri.classList.remove('on'); showHUD(); });
 v.addEventListener('ended', function () {
   posDrop();
+  if (curKey) seenPut(curKey);                 /* 播完这一集 = 看完，列表里打 ✓ */
+  paintProgress();
+  /* 「播完这集自动停」：到这儿就停，不连播。一次性，用完自己关掉。 */
+  if (SLEEP.epi) {
+    SLEEP.epi = 0; sleepPaint();
+    osdSleep(t2('Sleep timer · stopped after this episode', '睡眠定时 · 播完这集已停'));
+    return;
+  }
   if (SET.autoNext && LIST.length > 1 && curIdx >= 0 && curIdx + 1 < LIST.length) {
     var nxt = curIdx + 1;
     setTimeout(function () { if (curIdx === nxt - 1) loadEntry(nxt); }, 900);
