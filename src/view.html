@@ -617,7 +617,7 @@
   /* 面板给按钮让出顶上一行；按钮压在面板上面，开着面板也能一键切换 / 收起 */
   body.touch #plist, body.touch #set { top: calc(58px + env(safe-area-inset-top, 0px)); z-index: 23; }
   @media (max-width: 520px) {
-    #plist, #set { width: calc(100vw - 28px); }
+    body.touch #plist, body.touch #set { width: calc(100vw - 28px); }
   }
 
   /* ── 滑块拖动数值气泡：拖动任意滑块时浮在它下方，松手消失 ── */
@@ -2268,12 +2268,21 @@ function epi(name) {
 /* 触控端 = 系统说「这台设备没有鼠标悬停」（手机 / 平板，含 iPad）。
    这台设备上：没有 hover，左右边缘热区触发不了 → 右上角给两个按钮（列表 / 设置）；
    控件 0.8 秒就收对手指太快 → 给 3 秒；点画面第一下只叫出控件，不暂停。 */
-var TOUCH = !!(window.matchMedia && (matchMedia('(hover: none)').matches || matchMedia('(pointer: coarse)').matches));
+var TOUCH = !!(window.matchMedia && (matchMedia('(hover: none)').matches || matchMedia('(pointer: coarse)').matches))
+  /* iPadOS 的 Safari 把自己报成「Mac」；接了鼠标 / 触控板之后系统又会说「有悬停」。
+     光看上面两条，接了鼠标的 iPad 会被当成电脑：手指还是没有任何入口。
+     多点触控 + 自称 Mac = iPad，一律按触控端处理（鼠标照样能用，见下面的 lastPtrMouse）。 */
+  || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform || ''));
 if (TOUCH) document.body.classList.add('touch');
 var IDLE_MS = TOUCH ? 3000 : 800, uiStamp = 0;
 var lastTouchAt = 0;                 /* 最近一次手指按下的时间：之后几百毫秒内的「鼠标事件」都是浏览器模拟的，不算悬停 */
 function justTouched() { return Date.now() - lastTouchAt < 800; }
-window.addEventListener('pointerdown', function (e) { if (e.pointerType === 'touch') lastTouchAt = Date.now(); showUI(); }, { passive: true });
+var lastPtrMouse = false;            /* 最近一次按下是鼠标 / 触控板（不是手指）—— 接了鼠标的 iPad 用得上 */
+window.addEventListener('pointerdown', function (e) {
+  if (e.pointerType === 'touch') { lastTouchAt = Date.now(); lastPtrMouse = false; }
+  else lastPtrMouse = true;
+  showUI();
+}, { passive: true });
 function setIdle(on) {
   if (document.body.classList.contains('idle') === on) return;   /* 值没变 → 不碰 DOM */
   document.body.classList.toggle('idle', on);
@@ -3066,7 +3075,7 @@ function markCur() {
   plBody.scrollTop = Math.max(0, row.offsetTop - plBody.clientHeight / 2 + row.offsetHeight / 2);
 }
 function openList(on) {
-  if (on) openSet(false);
+  if (on) { tapCancel(); openSet(false); }
   plist.classList.toggle('on', !!on);
   document.body.classList.toggle('haslist', !!on);
   if (on) { showUI(); paintProgress(); }
@@ -3074,6 +3083,7 @@ function openList(on) {
 }
 function openSet(on) {
   if (on) {
+    tapCancel();
     plist.classList.remove('on');
     document.body.classList.remove('haslist');
   }
@@ -3646,12 +3656,13 @@ v.addEventListener('click', function () {
      吞掉它，否则长按完立刻暂停；short click（没触发快放）照常 toggle。 */
   if (swallowClick) { swallowClick = false; return; }
   if (!hasSrc) return;
-  if (!TOUCH) { toggle(); return; }
+  if (!TOUCH || lastPtrMouse) { tapCancel(); toggle(); return; }
   /* 触控端：① 面板开着 → 点面板外面 = 收起，不改播放；
      ② 控件是收着的 → 这一下只把控件叫出来（不然每次想点按钮都先把片子暂停了）；
      ③ 其余 → 等一小下看有没有第二下：没有才播放 / 暂停，有就是全屏（iOS 不发 dblclick，自己数）。 */
   if (plist.classList.contains('on') || setp.classList.contains('on')) {
-    openList(false); openSet(false); showUI(); lastTap = 0; return;
+    tapCancel();
+    openList(false); openSet(false); showUI(); return;
   }
   var now = Date.now(), dbl = (now - lastTap < 320);
   lastTap = now;
@@ -3661,9 +3672,14 @@ v.addEventListener('click', function () {
   tapTimer = setTimeout(function () { tapTimer = 0; toggle(); }, 320);
 });
 var lastTap = 0, tapTimer = 0, bodyWasIdle = false;
+function tapCancel() {               /* 丢掉还没到点的「单击 = 播放 / 暂停」：面板已经开了，或这一下是鼠标点的 */
+  clearTimeout(tapTimer); tapTimer = 0; lastTap = 0;
+}
 /* 手指落下的那一刻控件是不是收着的 —— 必须在 pointerdown 记：等 click 来时 showUI 早把 idle 撤了 */
-v.addEventListener('pointerdown', function (e) { if (e.pointerType === 'touch') bodyWasIdle = document.body.classList.contains('idle'); });
-v.addEventListener('dblclick', function () { if (!TOUCH) fullscreen(); });
+v.addEventListener('pointerdown', function (e) {
+  bodyWasIdle = e.pointerType === 'touch' && document.body.classList.contains('idle');
+});
+v.addEventListener('dblclick', function () { if (!TOUCH || lastPtrMouse) fullscreen(); });
 
 /* ── 左键 / 触控板按压长按 → 2× 快放 ──
    触控板按下去（click）浏览器给的就是 pointerdown(button=0) + pointerup，
